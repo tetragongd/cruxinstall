@@ -1,0 +1,112 @@
+#!/bin/bash
+set -euo pipefail
+
+CONF="./crux.conf"
+[[ -f "$CONF" ]] || { echo "Missing $CONF!"; exit 1; }
+
+# Parse INI-style config
+while IFS='=' read -r key val; do
+    key=$(echo "$key" | xargs)
+    [[ -z "$key" || "$key" == \#* || "$key" == \[* ]] && continue
+    val="${val%%#*}"
+    val=$(echo "$val" | xargs)
+    printf -v "$key" '%s' "$val"
+done < "$CONF"
+
+echo ">>> Starting CRUX 3.8 base install on $DISK..."
+
+# 1. Auto-Partition (if enabled)
+if [[ "${AUTO_PART:-no}" == "yes" ]]; then
+    wipefs -af "$DISK"
+    parted -s "$DISK" mklabel gpt
+    parted -s "$DISK" mkpart EFI fat32 1MiB 513MiB
+    parted -s "$DISK" set 1 esp on
+
+    if [[ -n "${SWAP:-}" ]]; then
+        parted -s "$DISK" mkpart SWAP linux-swap 513MiB 8705MiB
+        parted -s "$DISK" mkpart ROOT ext4 8705MiB 100%
+    else
+        parted -s "$DISK" mkpart ROOT ext4 513MiB 100%
+    fi
+    partprobe "$DISK"
+    sleep 1
+fi
+
+# 2. Format & Mount
+mkfs.fat -F32 "$EFI"
+mkfs.ext4 -F "$ROOT"
+[[ -n "${SWAP:-}" ]] && mkswap "$SWAP" && swapon "$SWAP"
+
+mount "$ROOT" /mnt
+mkdir -p /mnt/boot/efi /mnt/var/lib/pkg
+mount "$EFI" /mnt/boot/efi
+touch /mnt/var/lib/pkg/db
+
+# 3. Unpack Base CRUX 3.8 Packages (core + opt)
+ISO_PKG_DIR="/media/crux"
+[[ -d /cdrom/crux ]] && ISO_PKG_DIR="/cdrom/crux"
+
+echo ">>> Unpacking core and opt packages..."
+for pkg in "$ISO_PKG_DIR"/core/*.pkg.tar.* "$ISO_PKG_DIR"/opt/*.pkg.tar.*; do
+    pkgadd -r /mnt "$pkg"
+done
+
+# 4. Generate /etc/fstab & /etc/rc.conf
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT")
+EFI_UUID=$(blkid -s UUID -o value "$EFI")
+
+cat > /mnt/etc/fstab <<EOF
+UUID=$ROOT_UUID   /          ext4   defaults,noatime   0   1
+UUID=$EFI_UUID    /boot/efi  vfat   defaults,noatime   0   2
+tmpfs             /tmp       tmpfs  defaults           0   0
+EOF
+
+if [[ -n "${SWAP:-}" ]]; then
+    SWAP_UUID=$(blkid -s UUID -o value "$SWAP")
+    echo "UUID=$SWAP_UUID   none       swap   sw                 0   0" >> /mnt/etc/fstab
+fi
+
+cat > /mnt/etc/rc.conf <<EOF
+FONT=default
+KEYMAP=${KEYMAP:-us}
+TIMEZONE=${TIMEZONE:-UTC}
+HOSTNAME=${HOSTNAME:-crux}
+SYSLOG=sysklogd
+SERVICES=(net crond)
+EOF
+
+# 5. Chroot: Locale, Kernel 6.12.23, GRUB, Passwords
+mount --bind /dev /mnt/dev
+mount --bind /tmp /mnt/tmp
+mount --bind /run /mnt/run
+mount -t proc proc /mnt/proc
+mount -t sysfs none /mnt/sys
+mount -t devpts -o noexec,nosuid,gid=tty,mode=0620 devpts /mnt/dev/pts
+[[ -d /sys/firmware/efi/efivars ]] && mount --bind /sys/firmware/efi/efivars /mnt/sys/firmware/efi/efivars
+
+chroot /mnt /bin/bash -e <<EOF
+localedef -i en_US -f UTF-8 "${LOCALE:-en_US.UTF-8}"
+
+KDIR=\$(ls -d /usr/src/linux-* | head -n1)
+KVER=\${KDIR#/usr/src/linux-}
+cd "\$KDIR"
+make olddefconfig
+make -j"\$(nproc)" all
+make modules_install
+cp arch/x86/boot/bzImage "/boot/vmlinuz-\$KVER"
+cp System.map "/boot/System.map-\$KVER"
+
+grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=CRUX
+grub-mkconfig -o /boot/grub/grub.cfg
+
+echo "root:${ROOTPASS}" | chpasswd
+
+if [[ -n "${USERNAME:-}" ]]; then
+    useradd -m -s /bin/bash -G audio,video,wheel "${USERNAME}"
+    echo "${USERNAME}:${USERPASS}" | chpasswd
+    echo "%wheel ALL=(ALL:ALL) ALL" >> /etc/sudoers
+fi
+EOF
+
+echo ">>> Base install complete! Reboot into your TTY and run 'ports -u' when ready."
+
